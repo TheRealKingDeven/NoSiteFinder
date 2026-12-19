@@ -150,6 +150,32 @@ enum Finder {
         return urls
     }
 
+    /// Bing HTML results as a second opinion. nil = blocked/failed.
+    static func bing(_ q: String) async -> [String]? {
+        var c = URLComponents(string: "https://www.bing.com/search")!
+        c.queryItems = [.init(name: "q", value: q), .init(name: "count", value: "15")]
+        var r = URLRequest(url: c.url!)
+        r.timeoutInterval = 12
+        r.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+        guard let (d, _) = try? await URLSession.shared.data(for: r) else { return nil }
+        let body = String(decoding: d, as: UTF8.self)
+        if body.lowercased().contains("captcha") { return nil }
+        guard let re = try? NSRegularExpression(pattern: "<h2[^>]*><a[^>]*href=\"(https?://[^\"]+)\"") else { return nil }
+        let ns = body as NSString
+        var urls: [String] = []
+        for m in re.matches(in: body, range: NSRange(location: 0, length: ns.length)) {
+            var u = ns.substring(with: m.range(at: 1)).replacingOccurrences(of: "&amp;", with: "&")
+            if u.contains("bing.com/ck/a"), let r2 = u.range(of: "[&?]u=a1[^&]+", options: .regularExpression) {
+                var b64 = String(u[r2].dropFirst(4)).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+                while b64.count % 4 != 0 { b64 += "=" }
+                if let dd = Data(base64Encoded: b64), let dec = String(data: dd, encoding: .utf8) { u = dec } else { continue }
+            }
+            if !urls.contains(u) { urls.append(u) }
+        }
+        if urls.isEmpty { return body.contains("b_algo") || body.contains("No results") ? [] : nil }
+        return urls
+    }
+
     static func matches(page p: String, host h: String, name: String, phone ph: String) -> Bool {
         let low = p.lowercased()
         if parked.contains(where: { low.contains($0) }) { return false }
@@ -171,16 +197,19 @@ enum Finder {
         }
         var anyOK = false
         for q in queries {
-            guard let urls = await ddg(q) else { continue }
-            anyOK = true
-            var checked = 0
-            for u in urls {
-                let h = host(u)
-                if h.isEmpty || isDirectory(h) { continue }
-                checked += 1
-                if checked > 4 { break }
-                guard let p = await page(u) else { continue }
-                if matches(page: p, host: h, name: name, phone: ph) { return true }
+            let engines: [(String) async -> [String]?] = [ddg, bing]
+            for engine in engines {
+                guard let urls = await engine(q) else { continue }
+                anyOK = true
+                var checked = 0
+                for u in urls {
+                    let h = host(u)
+                    if h.isEmpty || isDirectory(h) { continue }
+                    checked += 1
+                    if checked > 4 { break }
+                    guard let p = await page(u) else { continue }
+                    if matches(page: p, host: h, name: name, phone: ph) { return true }
+                }
             }
         }
         return anyOK ? false : nil
