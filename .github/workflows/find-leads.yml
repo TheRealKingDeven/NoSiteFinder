@@ -1,0 +1,57 @@
+name: Find businesses with no website
+
+on:
+  workflow_dispatch:
+    inputs:
+      location:
+        description: "City / area, e.g. Austin, TX"
+        required: true
+      categories:
+        description: "Comma-separated: plumber, electrician, restaurant, barber, mechanic... or raw OSM tags like shop=bakery"
+        default: "plumber,electrician,restaurant,barber,mechanic"
+      radius_km:
+        description: "Search radius in km (max 50)"
+        default: "10"
+      require_contact:
+        description: "Only keep leads with a phone or email on record"
+        type: boolean
+        default: true
+      probe_domains:
+        description: "Guess domains (name.com etc.) to catch sites OSM doesn't know about"
+        type: boolean
+        default: true
+      include_social_only:
+        description: "Include businesses whose only web presence is Facebook/Instagram/Linktree"
+        type: boolean
+        default: true
+      include_dead_sites:
+        description: "Include businesses whose listed website no longer loads"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  find:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run finder
+        env:
+          LOCATION: ${{ inputs.location }}
+          CATEGORIES: ${{ inputs.categories }}
+          RADIUS_KM: ${{ inputs.radius_km }}
+          REQUIRE_CONTACT: ${{ inputs.require_contact }}
+          PROBE_DOMAINS: ${{ inputs.probe_domains }}
+          INCLUDE_SOCIAL_ONLY: ${{ inputs.include_social_only }}
+          INCLUDE_DEAD_SITES: ${{ inputs.include_dead_sites }}
+        run: python find_leads.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: leads
+          path: output/
