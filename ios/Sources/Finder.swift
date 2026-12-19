@@ -109,7 +109,7 @@ enum Finder {
 
     static func probe(name: String, phone: String, city: String) async -> Bool {
         let nl = name.lowercased(), ph = digits(phone), toks = tokens(name).filter { $0.count > 2 }
-        for d in guessDomains(name, city: city).prefix(12) {
+        for d in guessDomains(name, city: city).prefix(6) {
             guard let p = await page("https://" + d) else { continue }
             let low = p.lowercased()
             if parked.contains(where: { low.contains($0) }) { continue }
@@ -120,8 +120,84 @@ enum Finder {
         return false
     }
 
+    static let directories = social + ["linkedin.com", "pinterest.com", "yellowpages.com", "mapquest.com", "bbb.org",
+        "tripadvisor.com", "angi.com", "thumbtack.com", "nextdoor.com", "manta.com", "houzz.com", "foursquare.com",
+        "wikipedia.org", "indeed.com", "glassdoor.com", "chamberofcommerce.com", "porch.com", "homeadvisor.com",
+        "ubereats.com", "grubhub.com", "opentable.com", "superpages.com", "hotfrog.com", "alignable.com",
+        "buildzoom.com", "birdeye.com", "restaurantji.com", "menupix.com", "allmenus.com", "zomato.com", "apple.com",
+        "bing.com", "reddit.com", "groupon.com", "citysearch.com", "dnb.com", "opencorporates.com", "bizapedia.com",
+        "yellowbot.com", "merchantcircle.com", "duckduckgo.com", "tiktok.com", "mapquest.com", "waze.com",
+        "doordash.com", "seamless.com", "menuism.com", "zmenu.com", "sirved.com", "citysquares.com", "usacitymap.com"]
+    static func isDirectory(_ h: String) -> Bool { directories.contains { h == $0 || h.hasSuffix("." + $0) } }
+
+    /// Real web search (DuckDuckGo HTML) from the phone itself. nil = blocked/failed.
+    static func ddg(_ q: String) async -> [String]? {
+        var c = URLComponents(string: "https://html.duckduckgo.com/html/")!
+        c.queryItems = [.init(name: "q", value: q)]
+        var r = URLRequest(url: c.url!)
+        r.timeoutInterval = 12
+        r.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        guard let (d, _) = try? await URLSession.shared.data(for: r) else { return nil }
+        let body = String(decoding: d, as: UTF8.self)
+        if body.contains("anomaly") || body.contains("challenge-form") { return nil }
+        guard let re = try? NSRegularExpression(pattern: "uddg=([^&\"']+)") else { return nil }
+        let ns = body as NSString
+        var urls: [String] = []
+        for m in re.matches(in: body, range: NSRange(location: 0, length: ns.length)) {
+            if let u = ns.substring(with: m.range(at: 1)).removingPercentEncoding, !urls.contains(u) { urls.append(u) }
+        }
+        if urls.isEmpty { return body.contains("No results") ? [] : nil }
+        return urls
+    }
+
+    static func matches(page p: String, host h: String, name: String, phone ph: String) -> Bool {
+        let low = p.lowercased()
+        if parked.contains(where: { low.contains($0) }) { return false }
+        if ph.count == 10 && p.filter(\.isNumber).contains(ph) { return true }
+        let n = norm(name)
+        guard n.count >= 4, norm(low).contains(n) else { return false }
+        let sld = norm(h.split(separator: ".").dropLast().last.map(String.init) ?? h)
+        if tokens(name).contains(where: { $0.count >= 4 && sld.contains($0) }) { return true }
+        if let r = low.range(of: "<title[^>]*>[^<]*", options: .regularExpression), norm(String(low[r])).contains(n) { return true }
+        return false
+    }
+
+    /// true = found its website, false = searched and found none, nil = search unavailable
+    static func hasWebsite(name: String, phone: String, city: String) async -> Bool? {
+        var queries = ["\"\(name)\" \(city)"]
+        let ph = digits(phone)
+        if ph.count == 10 {
+            queries.append("\"\(ph.prefix(3))-\(ph.dropFirst(3).prefix(3))-\(ph.suffix(4))\"")
+        }
+        var anyOK = false
+        for q in queries {
+            guard let urls = await ddg(q) else { continue }
+            anyOK = true
+            var checked = 0
+            for u in urls {
+                let h = host(u)
+                if h.isEmpty || isDirectory(h) { continue }
+                checked += 1
+                if checked > 4 { break }
+                guard let p = await page(u) else { continue }
+                if matches(page: p, host: h, name: name, phone: ph) { return true }
+            }
+        }
+        return anyOK ? false : nil
+    }
+
+    /// 1 = has a website, 0 = verified none found, -1 = couldn't verify
+    static func verify(name: String, phone: String, city: String) async -> Int {
+        if await probe(name: name, phone: phone, city: city) { return 1 }
+        switch await hasWebsite(name: name, phone: phone, city: city) {
+        case .some(true): return 1
+        case .some(false): return 0
+        case .none: return -1
+        }
+    }
+
     static func run(location: String, categories: [String], radiusKm: Double, requireContact: Bool,
-                    probeDomains: Bool, includeSocial: Bool, progress: @escaping @MainActor (String) -> Void) async throws -> [Lead] {
+                    probeDomains: Bool, includeSocial: Bool, strict: Bool, progress: @escaping @MainActor (String) -> Void) async throws -> [Lead] {
         await progress("Locating \(location)…")
         let (lat, lon) = try await geocode(location)
         let city = location.split(separator: ",").first.map(String.init) ?? location
@@ -157,28 +233,38 @@ enum Finder {
                               score: score, googleURL: URL(string: "https://www.google.com/search?q=" + q)))
         }
 
+        cands.sort { $0.score > $1.score }
+        let limit = probeDomains ? min(cands.count, 40) : 0
         var leads: [Lead] = []
-        if probeDomains {
-            await progress("Checking \(cands.count) businesses for hidden websites…")
-            var i = 0
-            while i < cands.count {
-                let chunk = Array(cands[i..<min(i + 8, cands.count)])
-                i += 8
-                await withTaskGroup(of: (Lead, Bool).self) { g in
-                    for var l in chunk {
-                        g.addTask {
-                            if l.status != "no_site" { return (l, false) }
-                            let found = await probe(name: l.name, phone: l.phone, city: city)
-                            if !found { l.status = "likely_no_site" }
-                            return (l, found)
-                        }
+        var i = 0
+        while i < limit {
+            try Task.checkCancellation()
+            let chunk = Array(cands[i..<min(i + 3, limit)])
+            i += 3
+            let results: [(Lead, Int)] = await withTaskGroup(of: (Lead, Int).self, returning: [(Lead, Int)].self) { g in
+                for l in chunk {
+                    g.addTask {
+                        var l2 = l
+                        let v = await verify(name: l2.name, phone: l2.phone, city: city)
+                        if v == 0 { if l2.status == "no_site" { l2.status = "likely_no_site" } }
+                        else if v == -1 { l2.status = l2.status == "no_site" ? "no_site_unverified" : "social_unverified" }
+                        return (l2, v)
                     }
-                    for await (l, found) in g where !found { leads.append(l) }
                 }
-                await progress("Checked \(min(i, cands.count)) of \(cands.count)…")
+                var out: [(Lead, Int)] = []
+                for await r in g { out.append(r) }
+                return out
             }
-        } else {
-            leads = cands.map { var l = $0; if l.status == "no_site" { l.status = "no_site_unverified" }; return l }
+            for (l, v) in results where v != 1 { leads.append(l) }
+            await progress("Verified \(min(i, limit)) of \(limit) with web search…")
+            try? await Task.sleep(nanoseconds: 700_000_000)
+        }
+        for var l in cands.dropFirst(limit) {
+            l.status = l.status == "no_site" ? "no_site_unverified" : "social_unverified"
+            leads.append(l)
+        }
+        if strict && probeDomains {
+            leads = leads.filter { ["likely_no_site", "social_only", "dead_site"].contains($0.status) }
         }
         return leads.sorted { $0.score > $1.score }
     }

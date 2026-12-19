@@ -32,6 +32,7 @@ struct ContentView: View {
     @State private var requireContact = true
     @State private var probe = true
     @State private var includeSocial = true
+    @State private var strict = true
     @State private var showOptions = false
     @State private var leads: [Lead] = []
     @State private var status = ""
@@ -128,7 +129,8 @@ struct ContentView: View {
                         Slider(value: $radius, in: 1...50, step: 1).tint(neon)
                     }
                     Toggle("Only leads with phone or email", isOn: $requireContact)
-                    Toggle("Check for hidden websites", isOn: $probe)
+                    Toggle("Verify with web search", isOn: $probe)
+                    Toggle("Only show verified (recommended)", isOn: $strict)
                     Toggle("Include Facebook-only", isOn: $includeSocial)
                 }
                 .tint(neon).font(.subheadline).padding(.top, 12)
@@ -199,8 +201,8 @@ struct ContentView: View {
         do {
             leads = try await Finder.run(location: location, categories: cats, radiusKm: radius,
                                          requireContact: requireContact, probeDomains: probe,
-                                         includeSocial: includeSocial) { status = $0 }
-            status = leads.isEmpty ? "Try a bigger radius or different niches." : ""
+                                         includeSocial: includeSocial, strict: strict) { status = $0 }
+            status = leads.isEmpty ? "Nothing verified. Try a bigger radius, or wait a minute if web search got rate-limited, or turn off Only show verified." : ""
         } catch { status = error.localizedDescription }
     }
 }
@@ -211,7 +213,8 @@ struct LeadCard: View {
 
     private var badge: (String, Color) {
         switch lead.status {
-        case "likely_no_site", "no_site": return ("NO SITE", Color.green)
+        case "likely_no_site": return ("VERIFIED NO SITE", Color.green)
+        case "no_site": return ("NO SITE", Color.green)
         case "social_only": return ("FB ONLY", Color.orange)
         case "dead_site": return ("DEAD SITE", hot)
         default: return ("UNVERIFIED", Color.yellow)
